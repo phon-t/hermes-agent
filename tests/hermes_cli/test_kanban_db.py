@@ -516,9 +516,14 @@ def test_respawn_guard_ignores_auth_words_in_crashed_worker_output(kanban_home):
         kb.claim_task(conn, crashed_id)
         crashed_run_id = kb.get_task(conn, crashed_id).current_run_id
         conn.execute(
-            "UPDATE task_runs SET outcome='crashed', status='failed', ended_at=? "
-            "WHERE id=?",
-            (5_000_000, crashed_run_id),
+            "UPDATE task_runs SET outcome='crashed', status='failed', ended_at=?, "
+            "error=? WHERE id=?",
+            (
+                5_000_000,
+                "pid 1 killed by signal 9. Worker's last output: "
+                "'env -u ANTHROPIC_API_KEY claude auth status --text'",
+                crashed_run_id,
+            ),
         )
         conn.execute(
             "UPDATE tasks SET status='ready', current_run_id=NULL, "
@@ -535,9 +540,9 @@ def test_respawn_guard_ignores_auth_words_in_crashed_worker_output(kanban_home):
         kb.claim_task(conn, spawn_failed_id)
         spawn_run_id = kb.get_task(conn, spawn_failed_id).current_run_id
         conn.execute(
-            "UPDATE task_runs SET outcome='spawn_failed', status='failed', ended_at=? "
-            "WHERE id=?",
-            (5_000_000, spawn_run_id),
+            "UPDATE task_runs SET outcome='spawn_failed', status='failed', ended_at=?, "
+            "error=? WHERE id=?",
+            (5_000_000, "provider authentication failed", spawn_run_id),
         )
         conn.execute(
             "UPDATE tasks SET status='ready', current_run_id=NULL, "
@@ -549,6 +554,118 @@ def test_respawn_guard_ignores_auth_words_in_crashed_worker_output(kanban_home):
 
         assert kbd.check_respawn_guard(conn, crashed_id) is None
         assert kbd.check_respawn_guard(conn, spawn_failed_id) == "blocker_auth"
+
+
+def _seed_ended_run(conn, tid, *, outcome, ended_at, error=None, stamp=None):
+    """Claim ``tid``, end that run with ``outcome``/``error``, and requeue the
+    task to ``ready``. ``stamp`` sets the task-level ``last_failure_error``:
+    production failure paths write it alongside the run error, while
+    out-of-band transitions (e.g. a completion outside the dispatcher) leave
+    the old stamp behind — the shape behind #154423."""
+    kb.claim_task(conn, tid)
+    task = kb.get_task(conn, tid)
+    assert task is not None
+    run_id = task.current_run_id
+    status = "done" if outcome == "completed" else outcome
+    conn.execute(
+        "UPDATE task_runs SET outcome=?, status=?, ended_at=?, error=? WHERE id=?",
+        (outcome, status, ended_at, error, run_id),
+    )
+    conn.execute(
+        "UPDATE tasks SET status='ready', current_run_id=NULL, "
+        "claim_lock=NULL, claim_expires=NULL, worker_pid=NULL, "
+        "last_failure_error=? WHERE id=?",
+        (stamp, tid),
+    )
+    return run_id
+
+
+def test_respawn_guard_stale_stamp_superseded_by_completed_run(kanban_home, monkeypatch):
+    """#154423: the task-level ``last_failure_error`` stamp is never
+    superseded, so matching it re-trapped healthy cards as ``blocker_auth``
+    on every dispatcher tick even after a newer run completed. The guard must
+    read the LATEST run's own error — empty on a completed run."""
+    import hermes_cli.kanban_db as _kb
+
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "0")
+    now = 5_000_000
+    monkeypatch.setattr(_kb.time, "time", lambda: now)
+
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="stale stamp", assignee="a")
+        _seed_ended_run(conn, tid, outcome="failed", ended_at=now - 7200,
+                        error="provider quota exhausted",
+                        stamp="provider quota exhausted")
+        # Newer run completes; the out-of-band completion leaves the old
+        # quota stamp on the task row.
+        new_run = _seed_ended_run(conn, tid, outcome="completed",
+                                  ended_at=now - 100,
+                                  stamp="provider quota exhausted")
+        # Isolate the run evidence: no re-queue events after the success.
+        conn.execute("DELETE FROM task_events WHERE task_id=?", (tid,))
+        conn.commit()
+
+        # Inside the success window the correct guard is recent_success —
+        # never the stale stamp's blocker_auth.
+        assert kbd.check_respawn_guard(conn, tid) == "recent_success"
+
+        # Outside the success window nothing guards the card at all.
+        conn.execute("UPDATE task_runs SET ended_at=? WHERE id=?",
+                     (now - 4000, new_run))
+        conn.commit()
+        assert kbd.check_respawn_guard(conn, tid) is None
+
+
+def test_respawn_guard_matches_latest_run_error_not_stale_stamp(kanban_home, monkeypatch):
+    """#154423: the blocker regex must run against the latest run's error.
+    A stale quota stamp under a newer non-blocker failure must not park the
+    card; conversely a fresh quota failure recorded on the run must trip the
+    guard even when the task stamp is benign."""
+    import hermes_cli.kanban_db as _kb
+
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "0")
+    now = 5_000_000
+    monkeypatch.setattr(_kb.time, "time", lambda: now)
+
+    with kbc.connect() as conn:
+        stale_id = kb.create_task(conn, title="stale quota stamp", assignee="a")
+        _seed_ended_run(conn, stale_id, outcome="failed", ended_at=now - 7200,
+                        error="401 unauthorized", stamp="401 unauthorized")
+        _seed_ended_run(conn, stale_id, outcome="failed", ended_at=now - 100,
+                        error="network unreachable", stamp="401 unauthorized")
+        conn.commit()
+        assert kbd.check_respawn_guard(conn, stale_id) is None
+
+        fresh_id = kb.create_task(conn, title="fresh quota failure", assignee="a")
+        _seed_ended_run(conn, fresh_id, outcome="failed", ended_at=now - 100,
+                        error="insufficient_quota: exceeded your current quota",
+                        stamp="worker started")
+        conn.commit()
+        assert kbd.check_respawn_guard(conn, fresh_id) == "blocker_auth"
+
+
+def test_respawn_guard_review_lane_exempt_from_blocker(kanban_home, monkeypatch):
+    """#154423: the review-lane exemption used to sit BELOW the blocker
+    check, so a review card whose stamp matched never reached it. Review
+    cards are handoff inputs, not retry candidates: the lane returns None
+    even for a fresh quota failure, while the same card in the ready lane
+    still trips blocker_auth."""
+    import hermes_cli.kanban_db as _kb
+
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "0")
+    now = 5_000_000
+    monkeypatch.setattr(_kb.time, "time", lambda: now)
+
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="review handoff", assignee="a")
+        _seed_ended_run(conn, tid, outcome="failed", ended_at=now - 100,
+                        error="provider quota exhausted",
+                        stamp="provider quota exhausted")
+        conn.commit()
+
+        assert kbd.check_respawn_guard(conn, tid, lane="review") is None
+        # Control: the very same evidence still guards the ready lane.
+        assert kbd.check_respawn_guard(conn, tid) == "blocker_auth"
 
 
 def test_infrastructure_spawn_refusal_never_charges_the_card(

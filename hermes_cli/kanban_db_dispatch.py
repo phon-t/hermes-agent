@@ -1566,13 +1566,16 @@ def check_respawn_guard(
     checked BEFORE ``blocker_auth`` because the requeue stamps a quota-flavored
     ``last_failure_error`` that would otherwise park the task forever — that
     path never increments ``consecutive_failures``), ``"blocker_auth"``
-    (quota/auth pattern; the breaker still trips eventually), then for the
+    (quota/auth pattern in the LATEST run's own error — never the stale
+    task-level ``last_failure_error`` stamp, which newer runs supersede;
+    the breaker still trips eventually), then for the
     ready lane only ``"recent_success"`` (completed run within the window, unless
     a re-queue event arrived after it — a deliberate re-run) and ``"active_pr"``
     (PR URL in a recent comment; re-spawning risks a duplicate PR — unless a
     handoff event followed the comment: the named profile must work on that
-    PR). The review lane skips the last two: they are the *inputs* to a review
-    handoff. Stale / dead claim locks are NOT a guard reason — the reclaim
+    PR). The review lane skips the blocker check and the last two: a review
+    card is an *input* to a review handoff, not a retry candidate (#154423).
+    Stale / dead claim locks are NOT a guard reason — the reclaim
     passes own those.
     """
     row = conn.execute(
@@ -1591,7 +1594,7 @@ def check_respawn_guard(
     #    reaches the breaker.
     rl_cooldown = _kb._resolve_rate_limit_cooldown_seconds()
     latest_run = conn.execute(
-        "SELECT outcome, ended_at, metadata FROM task_runs "
+        "SELECT outcome, ended_at, metadata, error FROM task_runs "
         "WHERE task_id = ? AND ended_at IS NOT NULL "
         "ORDER BY ended_at DESC LIMIT 1",
         (task_id,),
@@ -1614,19 +1617,29 @@ def check_respawn_guard(
         # (spaced by the cooldown) until quota returns or a real run supersedes it.
         return None
 
-    # 2. Quota / auth blocker: retrying immediately will not help.  A plain
-    # crash is different: its persisted error includes the worker's last
-    # captured output, which is context rather than a diagnosis and may contain
-    # benign commands such as ``claude auth status`` (#117097).
-    err = _kb._lossy_text(row["last_failure_error"])
-    latest_outcome = latest_run["outcome"] if latest_run is not None else None
-    if err and latest_outcome != "crashed" and _RESPAWN_BLOCKER_RE.search(err):
-        return "blocker_auth"
-
     # Review-lane spawns stop here: a recent completed run and a fresh PR URL
     # are the canonical *inputs* to a review handoff, not duplicate-work signals.
+    # The exemption sits ABOVE the blocker check too: a review card is a handoff
+    # input, not a retry candidate, so a failure stamp — stale or fresh — must
+    # never park it (#154423).
     if lane == "review":
         return None
+
+    # 2. Quota / auth blocker: retrying immediately will not help.  Match the
+    # LATEST run's own error, not the task-level ``last_failure_error`` stamp:
+    # the stamp is never superseded, so matching it re-trapped healthy cards as
+    # ``blocker_auth`` on every dispatcher tick even after newer runs completed
+    # or handed off to review (#154423).  Fall back to the stamp only when no
+    # run has ever ended — a never-claimed task's failure has no run row to
+    # carry the error.  A plain crash is different: its persisted error includes
+    # the worker's last captured output, which is context rather than a diagnosis
+    # and may contain benign commands such as ``claude auth status`` (#117097).
+    latest_outcome = latest_run["outcome"] if latest_run is not None else None
+    err = _kb._lossy_text(
+        latest_run["error"] if latest_run is not None else row["last_failure_error"]
+    )
+    if err and latest_outcome != "crashed" and _RESPAWN_BLOCKER_RE.search(err):
+        return "blocker_auth"
 
     # 3. Completed run within guard window. Exception: an explicit re-queue
     #    AFTER that success (done→ready drag, re-promotion, unblock, reclaim) is
